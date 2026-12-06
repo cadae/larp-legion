@@ -3074,9 +3074,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array and counts may be written again in place: order writes into
-            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            // Ensure prior UAV writes on this list (both `ready.copies.pool`/`counts` and the
+            // title's `source` TLAS instance descriptor buffer) finish before `instances` runs.
+            l.list.ResourceBarrier(&[uav_barrier()]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);

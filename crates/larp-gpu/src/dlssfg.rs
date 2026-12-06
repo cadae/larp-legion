@@ -1204,8 +1204,9 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
-    /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
-    event: HANDLE,
+    /// Optional auto-reset Win32 event signalled when `fence` reaches `sent`.
+    /// `None` if event creation fails; `wait()` falls back to bounded polling.
+    event: Option<HANDLE>,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -1274,10 +1275,12 @@ fn wake_pacer() {
 
 impl Drop for Presenting {
     fn drop(&mut self) {
-        if !self.event.is_invalid() {
+        if let Some(event) = self.event
+            && !event.is_invalid()
+        {
             // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
             unsafe {
-                let _ = CloseHandle(self.event);
+                let _ = CloseHandle(event);
             }
         }
     }
@@ -1287,8 +1290,8 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-        // SAFETY: plain auto-reset event creation.
-        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
+        // SAFETY: plain auto-reset event creation; `None` falls back to bounded polling in `wait()`.
+        let event = unsafe { CreateEventW(None, false, false, None) }.ok();
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1469,10 +1472,13 @@ impl Presenting {
         if unsafe { self.fence.GetCompletedValue() } >= self.sent {
             return;
         }
-        // SAFETY: our fence and event; wait at most 2 seconds.
-        if !self.event.is_invalid() && unsafe { self.fence.SetEventOnCompletion(self.sent, self.event) }.is_ok() {
+        // SAFETY: our fence and optional event; wait at most 2 seconds.
+        if let Some(event) = self.event
+            && !event.is_invalid()
+            && unsafe { self.fence.SetEventOnCompletion(self.sent, event) }.is_ok()
+        {
             // SAFETY: live event handle with finite timeout.
-            unsafe { WaitForSingleObject(self.event, 2000) };
+            unsafe { WaitForSingleObject(event, 2000) };
             return;
         }
         let until = Instant::now() + Duration::from_secs(2);
