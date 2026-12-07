@@ -87,19 +87,32 @@ pub(crate) fn for_kind(kind: u32) -> usize {
     if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
 }
 
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
+/// `LARP_ONE_QUEUE`: the title's compute queues' submissions run on the
+/// graphics host queue too, in the order they are submitted, avoiding
+/// cross-queue fence synchronization and per-submission `Touch` tracking.
+/// Defaults on under Wine on AMD (RADV), off elsewhere; `0` / `1` override.
+#[cfg(test)]
 fn parse_one_queue(value: Option<&str>) -> bool {
     value.is_some_and(|value| value.trim() == "1")
 }
 
-fn one() -> bool {
+pub(crate) fn one() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = parse_one_queue(std::env::var("LARP_ONE_QUEUE").ok().as_deref());
+        let env = std::env::var("LARP_ONE_QUEUE");
+        let (on, why) = match env.as_deref().map(str::trim) {
+            Ok("1") => (true, "LARP_ONE_QUEUE=1"),
+            Ok("0") => (false, "LARP_ONE_QUEUE=0"),
+            _ if crate::host::on_wine() && crate::host::is_amd_ready() => {
+                (true, "Wine + AMD default (LARP_ONE_QUEUE=0 to disable)")
+            }
+            _ => (false, "default"),
+        };
         if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
+            tracing::info!(
+                why,
+                "host queues: one; the title's compute queues' submissions run on the graphics host queue"
+            );
         }
         on
     })
