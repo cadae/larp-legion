@@ -6737,58 +6737,6 @@ fn sweep_settle() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_SWEEP_SETTLE").is_some_and(|v| v == "1"))
 }
 
-fn copy_runs_emit(
-    list: &ID3D12GraphicsCommandList,
-    copies: &[CopyRef<'_>],
-    run: &mut [usize],
-    opt: bool,
-    local: &mut [u64; 2 * COPY_CLASSES],
-) {
-    // SAFETY: `list` is an open command list and all source/dest buffers remain live until submission finishes.
-    unsafe {
-        if opt {
-            if run.len() > 2 {
-                run.sort_unstable_by_key(|&i| {
-                    let c = &copies[i];
-                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
-                });
-            }
-            let mut i = 0;
-            while i < run.len() {
-                let first = &copies[run[i]];
-                let mut len = first.len;
-                let to_raw = first.to.as_raw();
-                let from_raw = first.from.as_raw();
-                while i + 1 < run.len() {
-                    let next = &copies[run[i + 1]];
-                    if next.class as usize == first.class as usize
-                        && next.to.as_raw() == to_raw
-                        && next.from.as_raw() == from_raw
-                        && first.at + len == next.at
-                        && first.offset + len == next.offset
-                    {
-                        len += next.len;
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-                list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
-                local[2 * first.class as usize] += 1;
-                local[2 * first.class as usize + 1] += len;
-                i += 1;
-            }
-        } else {
-            for &idx in run.iter() {
-                let copy = &copies[idx];
-                list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
-                local[2 * copy.class as usize] += 1;
-                local[2 * copy.class as usize + 1] += copy.len;
-            }
-        }
-    }
-}
-
 fn record_copy_stats(local: [u64; 2 * COPY_CLASSES], list_count: u64) {
     for (idx, val) in local.into_iter().enumerate() {
         if val != 0 {
