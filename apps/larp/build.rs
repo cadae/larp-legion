@@ -36,7 +36,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 /// The commit the program is built from, for the first line of its log
@@ -71,10 +71,13 @@ fn source_commit() {
 mod shader_sources;
 #[path = "build_support/dxc_path.rs"]
 mod dxc_path;
+#[path = "build_support/sampler_interface.rs"]
+mod sampler_interface;
 use shader_sources::source_files;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/sampler_interface.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
@@ -167,18 +170,18 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
-/// One file compiled; written beside the output and renamed, so a reader
-/// never sees half a file, and on failure the old output stays.
+/// One file compiled into a staged `.dxil.part` beside the output; published by
+/// `replacements()` only after all variants of the shader succeed, so a reader
+/// never sees half a file or mismatched DXIL/interface on failure.
 fn compile(
     dxc: &Path,
     from: &Path,
-    to: &Path,
+    part: &Path,
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
     rt_counts: bool,
 ) -> Result<(), String> {
-    let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args([
         "-nologo",
@@ -204,13 +207,14 @@ fn compile(
     let run = command
         .arg(from)
         .arg("-Fo")
-        .arg(&part)
+        .arg(part)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
+        let _ = std::fs::remove_file(part);
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
-    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+    Ok(())
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -276,8 +280,14 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
+    struct Replacement {
+        variants: Vec<(PathBuf, PathBuf)>,
+        interface: sampler_interface::Staged,
+        failed: AtomicBool,
+    }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut pending: Vec<Replacement> = Vec::new();
+    let mut jobs: Vec<(usize, &Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -302,6 +312,11 @@ fn replacements() {
                     path.display(),
                     source.display()
                 ));
+                continue;
+            }
+            // Handwritten `.interface` files are staged and published with
+            // their `.hlsl`'s DXIL variants in one transaction below.
+            if kind == "interface" {
                 continue;
             }
             let to = out.join(format!("{name}.{kind}"));
@@ -340,19 +355,46 @@ fn replacements() {
         .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true)))
         .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)))
         .collect();
+        let iface_out = out.join(format!("{name}.interface"));
+        let mut all_outputs = Vec::with_capacity(variants.len() + 1);
+        for (dir, _, _, _) in &variants {
+            std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            all_outputs.push(dir.join(format!("{name}.dxil")));
+        }
+        all_outputs.push(iface_out.clone());
+        let output_refs: Vec<&Path> = all_outputs.iter().map(PathBuf::as_path).collect();
+        if let Err(e) = sampler_interface::recover_outputs(&output_refs, &iface_out) {
+            failed.push(e);
+            continue;
+        }
+        let interface = match sampler_interface::stage(path, &source, &iface_out) {
+            Ok(staged) => staged,
+            Err(e) => {
+                failed.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
+        let replacement_index = pending.len();
+        let mut staged_variants = Vec::new();
         for (dir, heap_size, opt_flag, rt_counts) in variants {
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            let part = to.with_extension("dxil.part");
+            staged_variants.push((part.clone(), to));
+            jobs.push((replacement_index, path.as_path(), part, profile, heap_size, opt_flag, rt_counts));
         }
+        pending.push(Replacement {
+            variants: staged_variants,
+            interface,
+            failed: AtomicBool::new(false),
+        });
     }
     if !jobs.is_empty() {
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
-        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        jobs.sort_by_cached_key(|&(_, from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
         let workers = parallel_jobs().min(jobs.len());
         let next = AtomicUsize::new(0);
         let compile_failed = Mutex::new(Vec::new());
@@ -361,10 +403,13 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) = jobs.get(index) else {
+                        let Some(&(replacement_index, from, ref part, profile, heap_size, opt_flag, rt_counts)) =
+                            jobs.get(index)
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, part, profile, heap_size, opt_flag, rt_counts) {
+                            pending[replacement_index].failed.store(true, Ordering::Relaxed);
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -374,6 +419,14 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    for replacement in pending {
+        let compiled_ok = !replacement.failed.into_inner();
+        if let Err(e) =
+            sampler_interface::finalize_replacement(&replacement.variants, replacement.interface, compiled_ok)
+        {
+            failed.push(e);
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }
